@@ -8,6 +8,7 @@ from mcp_atlassian.utils.media import (
     ATTACHMENT_MAX_BYTES,
     fetch_and_encode_attachment,
     is_image_attachment,
+    read_image_dimensions,
 )
 
 
@@ -239,3 +240,90 @@ class TestFetchAndEncodeAttachment:
         assert encoded is None
         assert mime is None
         assert size == 150
+
+
+class TestReadImageDimensions:
+    """Header parsing for intrinsic image dimensions."""
+
+    @staticmethod
+    def _png(width: int, height: int) -> bytes:
+        import struct
+        import zlib
+
+        def chunk(tag: bytes, data: bytes) -> bytes:
+            body = tag + data
+            return (
+                struct.pack(">I", len(data))
+                + body
+                + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+            )
+
+        raw = b"".join(b"\x00" + bytes([1, 2, 3] * width) for _ in range(height))
+        return (
+            b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw))
+            + chunk(b"IEND", b"")
+        )
+
+    def test_png(self):
+        assert read_image_dimensions(self._png(240, 80)) == (240, 80)
+
+    def test_gif(self):
+        import struct
+
+        data = b"GIF89a" + struct.pack("<HH", 320, 200) + b"\x80\x00\x00" + b"\x00" * 10
+        assert read_image_dimensions(data) == (320, 200)
+
+    def test_bmp_top_down_height_is_absolute(self):
+        """A negative height means a top-down bitmap, not a negative size."""
+        import struct
+
+        data = b"BM" + b"\x00" * 16 + struct.pack("<ii", 64, -48) + b"\x00" * 28
+        assert read_image_dimensions(data) == (64, 48)
+
+    def test_webp_lossy(self):
+        import struct
+
+        data = (
+            b"RIFF"
+            + struct.pack("<I", 100)
+            + b"WEBPVP8 "
+            + b"\x00" * 10
+            + struct.pack("<HH", 320, 240)
+            + b"\x00" * 8
+        )
+        assert read_image_dimensions(data) == (320, 240)
+
+    def test_jpeg_walks_to_sof_marker(self):
+        import struct
+
+        # SOI, a APP0 segment to skip over, then SOF0 carrying the size.
+        data = (
+            b"\xff\xd8"
+            + b"\xff\xe0"
+            + struct.pack(">H", 16)
+            + b"\x00" * 14
+            + b"\xff\xc0"
+            + struct.pack(">H", 17)
+            + b"\x08"
+            + struct.pack(">HH", 480, 640)
+            + b"\x00" * 10
+        )
+        assert read_image_dimensions(data) == (640, 480)
+
+    @pytest.mark.parametrize(
+        "data",
+        [
+            b"",
+            b"short",
+            b"not an image at all, just text",
+            b"<svg xmlns='http://www.w3.org/2000/svg' width='100'></svg>",
+        ],
+    )
+    def test_unsupported_or_malformed_returns_none(self, data: bytes):
+        """Bad input yields None instead of raising."""
+        assert read_image_dimensions(data) is None
+
+    def test_truncated_png_returns_none(self):
+        assert read_image_dimensions(self._png(10, 10)[:12]) is None

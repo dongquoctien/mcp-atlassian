@@ -34,6 +34,50 @@ _IMAGE_LINE_RE = re.compile(
 )
 MEDIA_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$")
 
+# Jira-flavored size suffix on an image target: ``shot.png|width=600``, or
+# ``shot.png|width=600,height=400``. Matched against the tail of the target so
+# that filenames containing "|" are only split on a genuine size spec.
+_IMAGE_SIZE_SUFFIX_RE = re.compile(
+    r"\|(?P<spec>(?:width|height)\s*=\s*\d+"
+    r"(?:\s*,\s*(?:width|height)\s*=\s*\d+)*)\s*$",
+    re.IGNORECASE,
+)
+_IMAGE_SIZE_PAIR_RE = re.compile(
+    r"(?P<key>width|height)\s*=\s*(?P<value>\d+)", re.IGNORECASE
+)
+
+
+def _split_image_size(target: str) -> tuple[str, int | None, int | None]:
+    """Split a Jira-style size suffix off an image target.
+
+    ``shot.png|width=600,height=400`` becomes ``("shot.png", 600, 400)``.
+    A target without a valid suffix is returned unchanged with no dimensions,
+    so filenames that happen to contain "|" are left intact.
+
+    Args:
+        target: The raw image target from the Markdown link.
+
+    Returns:
+        A ``(target, width, height)`` tuple.
+    """
+    match = _IMAGE_SIZE_SUFFIX_RE.search(target)
+    if not match:
+        return (target, None, None)
+
+    width: int | None = None
+    height: int | None = None
+    for pair in _IMAGE_SIZE_PAIR_RE.finditer(match.group("spec")):
+        value = int(pair.group("value"))
+        # Zero is not a usable dimension; treat it as unset.
+        if value <= 0:
+            continue
+        if pair.group("key").lower() == "width":
+            width = value
+        else:
+            height = value
+
+    return (target[: match.start()], width, height)
+
 
 def _append_text_nodes(
     nodes: list[dict[str, Any]],
@@ -281,7 +325,9 @@ def _make_task_item(
 def markdown_to_adf(
     markdown_text: str,
     jira_base_url: str = "",
-    media_resolver: Callable[[str], str | None] | None = None,
+    media_resolver: (
+        Callable[[str], str | tuple[str, int | None, int | None] | None] | None
+    ) = None,
 ) -> dict[str, Any]:
     """Convert Markdown text to ADF (Atlassian Document Format) document.
 
@@ -298,7 +344,9 @@ def markdown_to_adf(
         markdown_text: Markdown-formatted text to convert.
         jira_base_url: Jira base URL used to link bare issue keys.
         media_resolver: Optional callable mapping an image target (filename,
-            numeric attachment id, or UUID) to a Media Services UUID.
+            numeric attachment id, or UUID) to a Media Services UUID, or to a
+            ``(uuid, width, height)`` tuple carrying the image's intrinsic
+            size. A ``|width=600`` suffix in the Markdown overrides it.
 
     Returns:
         ADF document dict with version, type, and content keys.
@@ -517,17 +565,43 @@ def markdown_to_adf(
         # --- Image (standalone ![alt](target) line) ---
         image_match = _IMAGE_LINE_RE.match(line)
         if image_match and media_resolver is not None:
-            target = image_match.group("target")
-            media_uuid = None
+            target, width, height = _split_image_size(image_match.group("target"))
+            resolved: str | tuple[str, int | None, int | None] | None = None
             try:
-                media_uuid = media_resolver(target)
+                resolved = media_resolver(target)
             except Exception:  # noqa: BLE001 - never fail a conversion on this
                 logger.warning(
                     "Failed to resolve image target %r to a media UUID", target
                 )
+
+            # A resolver may return a bare UUID, or a (uuid, width, height)
+            # tuple carrying the image's intrinsic size.
+            media_uuid: str | None = None
+            if isinstance(resolved, tuple):
+                media_uuid = resolved[0]
+                intrinsic_w, intrinsic_h = resolved[1], resolved[2]
+                # An explicit size in the Markdown always wins.
+                if width is None and height is None:
+                    width, height = intrinsic_w, intrinsic_h
+                elif intrinsic_w and intrinsic_h:
+                    # Jira does not infer the missing axis: a mediaSingle with a
+                    # width but no height renders 0px tall. Complete the pair
+                    # from the intrinsic aspect ratio.
+                    if height is None and width is not None:
+                        height = max(1, round(width * intrinsic_h / intrinsic_w))
+                    elif width is None and height is not None:
+                        width = max(1, round(height * intrinsic_w / intrinsic_h))
+            elif resolved:
+                media_uuid = resolved
+
             if media_uuid:
                 doc["content"].append(
-                    make_media_single(media_uuid, alt=image_match.group("alt"))
+                    make_media_single(
+                        media_uuid,
+                        alt=image_match.group("alt"),
+                        width=width,
+                        height=height,
+                    )
                 )
                 i += 1
                 continue

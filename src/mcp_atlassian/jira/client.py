@@ -24,6 +24,7 @@ from mcp_atlassian.utils.logging import (
     log_config_param,
     mask_sensitive,
 )
+from mcp_atlassian.utils.media import read_image_dimensions
 from mcp_atlassian.utils.oauth import configure_oauth_session
 from mcp_atlassian.utils.proxy import apply_proxy_configuration
 from mcp_atlassian.utils.ssl import configure_ssl_verification
@@ -33,6 +34,10 @@ from mcp_atlassian.utils.user_agent import get_default_user_agent
 
 from ..models.jira.adf import MEDIA_UUID_RE, markdown_to_adf
 from .config import JiraConfig, normalize_project_key
+
+# Bytes of an image fetched to read its header. JPEG can carry its SOF
+# segment well past the first block, so this is generous.
+_IMAGE_HEADER_BYTES = 65536
 
 # Configure logging
 logger = logging.getLogger("mcp-jira")
@@ -346,47 +351,99 @@ class JiraClient:
             return None
         return match.group(1)
 
+    def read_attachment_dimensions(
+        self, attachment_id: str | int
+    ) -> tuple[int, int] | None:
+        """Read an image attachment's intrinsic pixel size.
+
+        Fetches only the leading bytes of the attachment and parses the image
+        header, so a large screenshot costs a short ranged read rather than a
+        full download.
+
+        Args:
+            attachment_id: Numeric Jira attachment id.
+
+        Returns:
+            A ``(width, height)`` tuple, or None when it cannot be determined.
+        """
+        url = (
+            f"{self.config.url.rstrip('/')}"
+            f"/rest/api/3/attachment/content/{attachment_id}"
+        )
+        try:
+            response = self.jira._session.get(
+                url,
+                headers={"Range": f"bytes=0-{_IMAGE_HEADER_BYTES - 1}"},
+                stream=True,
+            )
+            data = response.content[:_IMAGE_HEADER_BYTES]
+        except Exception as exc:  # noqa: BLE001 - network/transport failures
+            logger.warning(
+                f"Failed to read image header for attachment {attachment_id}: {exc}"
+            )
+            return None
+
+        return read_image_dimensions(data)
+
     def _build_media_resolver(
         self, issue_key: str | None
-    ) -> Callable[[str], str | None] | None:
+    ) -> Callable[[str], tuple[str, int | None, int | None] | None] | None:
         """Build the image-target resolver used during Markdown→ADF conversion.
 
         Resolves, in order: a bare Media Services UUID (used as-is), a numeric
         attachment id, or an attachment filename looked up on ``issue_key``.
         Returns None when there is no issue context to resolve against.
+
+        Each resolved target is returned as ``(uuid, width, height)`` so the
+        converter can record the image's intrinsic size, the way the Jira
+        editor does. Dimensions are None for a bare UUID (no attachment to
+        measure) or when the header cannot be read.
         """
         if not issue_key or not self.config.is_cloud:
             return None
 
         filename_cache: dict[str, str] = {}
 
-        def resolve(target: str) -> str | None:
+        def resolve(target: str) -> tuple[str, int | None, int | None] | None:
+            # A bare UUID carries no attachment id, so there is nothing to measure.
             if MEDIA_UUID_RE.match(target):
-                return target
-            if target.isdigit():
-                return self.resolve_attachment_media_uuid(target)
+                return (target, None, None)
 
-            if not filename_cache:
-                try:
-                    issue = self.jira.get_issue(issue_key, fields="attachment")
-                    attachments = (issue or {}).get("fields", {}).get(
-                        "attachment"
-                    ) or []
-                    for att in attachments:
-                        if att.get("filename") and att.get("id"):
-                            filename_cache[att["filename"]] = str(att["id"])
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(f"Failed to list attachments for {issue_key}: {exc}")
+            attachment_id: str | None = None
+            if target.isdigit():
+                attachment_id = target
+            else:
+                if not filename_cache:
+                    try:
+                        issue = self.jira.get_issue(issue_key, fields="attachment")
+                        attachments = (issue or {}).get("fields", {}).get(
+                            "attachment"
+                        ) or []
+                        for att in attachments:
+                            if att.get("filename") and att.get("id"):
+                                filename_cache[att["filename"]] = str(att["id"])
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            f"Failed to list attachments for {issue_key}: {exc}"
+                        )
+                        return None
+
+                attachment_id = filename_cache.get(target)
+                if not attachment_id:
+                    logger.warning(
+                        f"No attachment named {target!r} on {issue_key}; "
+                        "leaving the image reference as text"
+                    )
                     return None
 
-            attachment_id = filename_cache.get(target)
-            if not attachment_id:
-                logger.warning(
-                    f"No attachment named {target!r} on {issue_key}; "
-                    "leaving the image reference as text"
-                )
+            media_uuid = self.resolve_attachment_media_uuid(attachment_id)
+            if not media_uuid:
                 return None
-            return self.resolve_attachment_media_uuid(attachment_id)
+
+            dimensions = self.read_attachment_dimensions(attachment_id)
+            if dimensions is None:
+                return (media_uuid, None, None)
+            return (media_uuid, dimensions[0], dimensions[1])
 
         return resolve
 

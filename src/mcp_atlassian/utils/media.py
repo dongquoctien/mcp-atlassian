@@ -136,3 +136,96 @@ def fetch_and_encode_attachment(
         mime_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
 
     return encoded, mime_type, actual_size
+
+
+def read_image_dimensions(data: bytes) -> tuple[int, int] | None:
+    """Read the pixel dimensions from an image file header.
+
+    Parses PNG, GIF, JPEG, BMP and WebP headers directly so that no imaging
+    dependency (Pillow) is required. SVG is intentionally unsupported: it has
+    no reliable intrinsic pixel size.
+
+    Args:
+        data: The leading bytes of an image file. A few hundred bytes are
+            enough for every format except JPEG, which may need more because
+            its size lives in a segment that can appear late in the file.
+
+    Returns:
+        A ``(width, height)`` tuple, or None when the format is unsupported
+        or the header is truncated/malformed.
+    """
+    if len(data) < 16:
+        return None
+
+    try:
+        # --- PNG: 8-byte signature, then IHDR with width/height as uint32 ---
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            if len(data) < 24 or data[12:16] != b"IHDR":
+                return None
+            width = int.from_bytes(data[16:20], "big")
+            height = int.from_bytes(data[20:24], "big")
+            return (width, height)
+
+        # --- GIF: dimensions are little-endian uint16 at offset 6 ---
+        if data.startswith((b"GIF87a", b"GIF89a")):
+            width = int.from_bytes(data[6:8], "little")
+            height = int.from_bytes(data[8:10], "little")
+            return (width, height)
+
+        # --- BMP: little-endian int32 at offset 18 ---
+        if data.startswith(b"BM"):
+            if len(data) < 26:
+                return None
+            width = int.from_bytes(data[18:22], "little", signed=True)
+            height = int.from_bytes(data[22:26], "little", signed=True)
+            # Height is negative for top-down bitmaps.
+            return (width, abs(height))
+
+        # --- WebP: RIFF container, three possible chunk layouts ---
+        if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+            chunk = data[12:16]
+            if chunk == b"VP8 " and len(data) >= 30:
+                # Lossy: 14-bit dimensions after the 3-byte start code.
+                width = int.from_bytes(data[26:28], "little") & 0x3FFF
+                height = int.from_bytes(data[28:30], "little") & 0x3FFF
+                return (width, height)
+            if chunk == b"VP8L" and len(data) >= 25:
+                # Lossless: 14-bit dimensions packed into 4 bytes, minus one.
+                bits = int.from_bytes(data[21:25], "little")
+                width = (bits & 0x3FFF) + 1
+                height = ((bits >> 14) & 0x3FFF) + 1
+                return (width, height)
+            if chunk == b"VP8X" and len(data) >= 30:
+                # Extended: 24-bit canvas size, stored minus one.
+                width = int.from_bytes(data[24:27], "little") + 1
+                height = int.from_bytes(data[27:30], "little") + 1
+                return (width, height)
+            return None
+
+        # --- JPEG: walk the segment chain to a SOF marker ---
+        if data.startswith(b"\xff\xd8"):
+            offset = 2
+            end = len(data)
+            while offset + 9 < end:
+                if data[offset] != 0xFF:
+                    offset += 1
+                    continue
+                marker = data[offset + 1]
+                # Standalone markers carry no length payload.
+                if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
+                    offset += 2
+                    continue
+                length = int.from_bytes(data[offset + 2 : offset + 4], "big")
+                if length < 2:
+                    return None
+                # SOF0-SOF15, excluding DHT/JPG/DAC which share the range.
+                if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+                    height = int.from_bytes(data[offset + 5 : offset + 7], "big")
+                    width = int.from_bytes(data[offset + 7 : offset + 9], "big")
+                    return (width, height)
+                offset += 2 + length
+            return None
+    except (IndexError, ValueError):
+        return None
+
+    return None

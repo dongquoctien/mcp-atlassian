@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from src.mcp_atlassian.models.jira.adf import (
+    _split_image_size,
     adf_to_text,
     extract_top_level_media_nodes,
     make_media_single,
@@ -1179,3 +1180,120 @@ class TestResolveAttachmentMediaUuid:
         """Network failures degrade to None instead of propagating."""
         client.jira._session.get.side_effect = RuntimeError("connection reset")
         assert client.resolve_attachment_media_uuid("22501") is None
+
+
+class TestImageSizeSyntax:
+    """Jira-style ``|width=600`` sizing on Markdown images."""
+
+    UUID = "40f0f0e8-b477-48c4-bc94-b8187b33e918"
+
+    def _resolver(self, width=None, height=None):
+        return lambda target: (self.UUID, width, height)
+
+    @pytest.mark.parametrize(
+        ("target", "expected"),
+        [
+            ("shot.png|width=600", ("shot.png", 600, None)),
+            ("shot.png|width=600,height=400", ("shot.png", 600, 400)),
+            ("shot.png|height=300", ("shot.png", None, 300)),
+            ("shot.png|WIDTH=600", ("shot.png", 600, None)),
+            ("shot.png|width = 600 , height = 400", ("shot.png", 600, 400)),
+            ("12345|width=800", ("12345", 800, None)),
+            ("shot.png", ("shot.png", None, None)),
+        ],
+    )
+    def test_split_image_size(self, target: str, expected: tuple) -> None:
+        """Valid size suffixes are split off the target."""
+        assert _split_image_size(target) == expected
+
+    @pytest.mark.parametrize(
+        "target",
+        [
+            "my|weird|name.png",  # pipes that are part of the filename
+            "report|v2.png",
+            "shot.png|width=abc",  # non-numeric value
+            "shot.png|foo=600",  # unknown key
+        ],
+    )
+    def test_split_image_size_leaves_target_intact(self, target: str) -> None:
+        """A target without a valid size spec is never truncated."""
+        assert _split_image_size(target) == (target, None, None)
+
+    def test_zero_is_not_a_dimension(self) -> None:
+        """width=0 is dropped rather than emitted as a zero-size image."""
+        assert _split_image_size("shot.png|width=0") == ("shot.png", None, None)
+
+    def test_explicit_size_sets_node_attrs(self) -> None:
+        """An explicit size lands on both the wrapper and the media node."""
+        doc = markdown_to_adf(
+            "![s](shot.png|width=600,height=400)", media_resolver=self._resolver()
+        )
+        node = doc["content"][0]
+        assert node["attrs"]["width"] == 600
+        assert node["attrs"]["widthType"] == "pixel"
+        assert node["content"][0]["attrs"]["width"] == 600
+        assert node["content"][0]["attrs"]["height"] == 400
+
+    def test_intrinsic_size_used_when_unspecified(self) -> None:
+        """With no suffix, the resolver's intrinsic dimensions are recorded."""
+        doc = markdown_to_adf(
+            "![s](shot.png)", media_resolver=self._resolver(1510, 400)
+        )
+        media_attrs = doc["content"][0]["content"][0]["attrs"]
+        assert media_attrs["width"] == 1510
+        assert media_attrs["height"] == 400
+
+    def test_explicit_size_overrides_intrinsic(self) -> None:
+        """A size in the Markdown wins over the file's real dimensions."""
+        doc = markdown_to_adf(
+            "![s](shot.png|width=600,height=200)",
+            media_resolver=self._resolver(1510, 400),
+        )
+        media_attrs = doc["content"][0]["content"][0]["attrs"]
+        assert media_attrs["width"] == 600
+        assert media_attrs["height"] == 200
+
+    def test_width_only_derives_height_from_aspect_ratio(self) -> None:
+        """Jira renders 0px tall without a height, so the pair is completed.
+
+        800x300 scaled to width 300 keeps the 8:3 ratio -> height 112
+        (300 * 300/800 = 112.5, banker's rounding lands on 112).
+        """
+        doc = markdown_to_adf(
+            "![s](shot.png|width=300)", media_resolver=self._resolver(800, 300)
+        )
+        media_attrs = doc["content"][0]["content"][0]["attrs"]
+        assert media_attrs["width"] == 300
+        assert media_attrs["height"] == 112
+
+    def test_height_only_derives_width_from_aspect_ratio(self) -> None:
+        """The same completion happens for a height-only request."""
+        doc = markdown_to_adf(
+            "![s](shot.png|height=150)", media_resolver=self._resolver(800, 300)
+        )
+        media_attrs = doc["content"][0]["content"][0]["attrs"]
+        assert media_attrs["height"] == 150
+        assert media_attrs["width"] == 400
+
+    def test_no_intrinsic_size_leaves_explicit_width_alone(self) -> None:
+        """Without intrinsic dimensions there is no ratio to complete from."""
+        doc = markdown_to_adf(
+            "![s](shot.png|width=300)", media_resolver=self._resolver(None, None)
+        )
+        media_attrs = doc["content"][0]["content"][0]["attrs"]
+        assert media_attrs["width"] == 300
+        assert "height" not in media_attrs
+
+    def test_string_resolver_still_supported(self) -> None:
+        """A resolver returning a bare UUID keeps working (no dimensions)."""
+        doc = markdown_to_adf("![s](shot.png)", media_resolver=lambda t: self.UUID)
+        node = doc["content"][0]
+        assert node["type"] == "mediaSingle"
+        assert "width" not in node["attrs"]
+
+    def test_sized_but_unresolved_keeps_text(self) -> None:
+        """An unresolved sized image still degrades to text."""
+        doc = markdown_to_adf(
+            "![s](missing.png|width=600)", media_resolver=lambda t: None
+        )
+        assert all(n["type"] != "mediaSingle" for n in doc["content"])
