@@ -1259,7 +1259,9 @@ class TestAddEditConversionParity:
             }
         )
         mixin.add_comment("TEST-1", self.MARKDOWN)
-        mixin._markdown_to_jira.assert_called_once_with(self.MARKDOWN)
+        mixin._markdown_to_jira.assert_called_once_with(
+            self.MARKDOWN, issue_key="TEST-1"
+        )
         # posted body is the exact object returned by _markdown_to_jira
         assert mixin._post_api3.call_args[0][1]["body"] is sentinel
         # and the Cloud ADD path must not touch the wiki preprocessor

@@ -404,7 +404,9 @@ class CommentsMixin(JiraClient):
 
         try:
             # Convert Markdown to Jira's markup format
-            jira_formatted_comment = self._markdown_to_jira(comment)
+            jira_formatted_comment = self._markdown_to_jira(
+                comment, issue_key=issue_key
+            )
 
             # Use v3 API on Cloud for ADF comments
             if isinstance(jira_formatted_comment, dict) and self.config.is_cloud:
@@ -559,7 +561,9 @@ class CommentsMixin(JiraClient):
 
         try:
             # Convert Markdown to Jira's markup format
-            jira_formatted_comment = self._markdown_to_jira(comment)
+            jira_formatted_comment = self._markdown_to_jira(
+                comment, issue_key=issue_key
+            )
 
             # Use v3 API on Cloud for ADF comments
             if isinstance(jira_formatted_comment, dict) and self.config.is_cloud:

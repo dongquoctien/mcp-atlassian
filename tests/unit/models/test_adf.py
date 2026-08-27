@@ -14,6 +14,7 @@ import pytest
 from src.mcp_atlassian.models.jira.adf import (
     adf_to_text,
     extract_top_level_media_nodes,
+    make_media_single,
     markdown_to_adf,
     merge_adf_with_preserved_media,
 )
@@ -1032,3 +1033,149 @@ class TestMarkdownToJiraDispatch:
         """Server/DC path with empty string returns empty string."""
         result = server_client._markdown_to_jira("")
         assert result == ""
+
+
+class TestMarkdownImagesToMedia:
+    """Markdown image syntax -> ADF mediaSingle nodes."""
+
+    UUID = "40f0f0e8-b477-48c4-bc94-b8187b33e918"
+
+    def test_make_media_single_shape(self):
+        """The node mirrors what the Jira editor stores for an attachment."""
+        node = make_media_single(self.UUID, alt="shot.png", width=610, height=268)
+        assert node["type"] == "mediaSingle"
+        assert node["attrs"]["layout"] == "align-start"
+        assert node["attrs"]["width"] == 610
+        assert node["attrs"]["widthType"] == "pixel"
+        media = node["content"][0]
+        assert media["type"] == "media"
+        assert media["attrs"]["type"] == "file"
+        assert media["attrs"]["id"] == self.UUID
+        # collection must be present (empty) for issue attachments
+        assert media["attrs"]["collection"] == ""
+        assert media["attrs"]["alt"] == "shot.png"
+
+    def test_make_media_single_omits_optional_attrs(self):
+        """No width/height/alt means those keys are absent, not null."""
+        node = make_media_single(self.UUID)
+        assert "width" not in node["attrs"]
+        assert "widthType" not in node["attrs"]
+        media_attrs = node["content"][0]["attrs"]
+        assert "alt" not in media_attrs
+        assert "width" not in media_attrs
+
+    def test_image_line_becomes_media_node(self):
+        """A standalone image line converts to mediaSingle via the resolver."""
+        doc = markdown_to_adf(
+            "![shot.png](shot.png)", media_resolver=lambda target: self.UUID
+        )
+        assert len(doc["content"]) == 1
+        node = doc["content"][0]
+        assert node["type"] == "mediaSingle"
+        assert node["content"][0]["attrs"]["id"] == self.UUID
+        assert node["content"][0]["attrs"]["alt"] == "shot.png"
+
+    def test_image_with_title_is_parsed(self):
+        """An optional Markdown title does not break target parsing."""
+        seen: list[str] = []
+
+        def resolver(target: str) -> str:
+            seen.append(target)
+            return self.UUID
+
+        doc = markdown_to_adf('![a](shot.png "a title")', media_resolver=resolver)
+        assert seen == ["shot.png"]
+        assert doc["content"][0]["type"] == "mediaSingle"
+
+    def test_image_mixed_with_other_blocks(self):
+        """Images coexist with headings and paragraphs in order."""
+        md = "## Title\n\n![x](x.png)\n\nAfter."
+        doc = markdown_to_adf(md, media_resolver=lambda t: self.UUID)
+        types = [n["type"] for n in doc["content"]]
+        assert types == ["heading", "mediaSingle", "paragraph"]
+
+    def test_no_resolver_keeps_text(self):
+        """Without a resolver the line stays text - never silently dropped."""
+        doc = markdown_to_adf("![shot](shot.png)")
+        assert all(n["type"] != "mediaSingle" for n in doc["content"])
+        assert "shot" in adf_to_text(doc)
+
+    def test_unresolved_target_keeps_text(self):
+        """A resolver returning None leaves the original reference visible."""
+        doc = markdown_to_adf("![shot](missing.png)", media_resolver=lambda t: None)
+        assert all(n["type"] != "mediaSingle" for n in doc["content"])
+        assert "shot" in adf_to_text(doc)
+
+    def test_resolver_exception_is_contained(self):
+        """A raising resolver degrades to text instead of failing conversion."""
+
+        def boom(target: str) -> str:
+            raise RuntimeError("network down")
+
+        doc = markdown_to_adf("![shot](shot.png)", media_resolver=boom)
+        assert all(n["type"] != "mediaSingle" for n in doc["content"])
+        assert "shot" in adf_to_text(doc)
+
+    def test_inline_image_is_not_converted(self):
+        """An image inside a sentence stays inline text (block-level only)."""
+        doc = markdown_to_adf(
+            "text ![img](x.png) more", media_resolver=lambda t: self.UUID
+        )
+        assert all(n["type"] != "mediaSingle" for n in doc["content"])
+
+
+class TestResolveAttachmentMediaUuid:
+    """Attachment id -> Media Services UUID via the 303 redirect."""
+
+    UUID = "40f0f0e8-b477-48c4-bc94-b8187b33e918"
+
+    @pytest.fixture
+    def client(self):
+        with patch("atlassian.Jira"):
+            from mcp_atlassian.jira.client import JiraClient
+
+            client = MagicMock(spec=JiraClient)
+            client.config = MagicMock()
+            client.config.is_cloud = True
+            client.config.url = "https://example.atlassian.net"
+            client.jira = MagicMock()
+            client.resolve_attachment_media_uuid = (
+                JiraClient.resolve_attachment_media_uuid.__get__(client, JiraClient)
+            )
+            return client
+
+    def _redirect(self, client, location, status=303):
+        response = MagicMock()
+        response.status_code = status
+        response.headers = {"Location": location}
+        client.jira._session.get.return_value = response
+
+    def test_extracts_uuid_from_location(self, client):
+        """The UUID is read out of the api.media.atlassian.com redirect."""
+        self._redirect(
+            client,
+            f"https://api.media.atlassian.com/file/{self.UUID}/binary?token=abc",
+        )
+        assert client.resolve_attachment_media_uuid("22501") == self.UUID
+
+    def test_does_not_follow_redirects(self, client):
+        """Following the redirect would lose the Location header."""
+        self._redirect(
+            client, f"https://api.media.atlassian.com/file/{self.UUID}/binary"
+        )
+        client.resolve_attachment_media_uuid("22501")
+        _, kwargs = client.jira._session.get.call_args
+        assert kwargs["allow_redirects"] is False
+
+    def test_missing_location_returns_none(self, client):
+        """A non-redirect response yields None rather than raising."""
+        response = MagicMock()
+        response.status_code = 200
+        response.headers = {}
+        client.jira._session.get.return_value = response
+        assert client.resolve_attachment_media_uuid("22501") is None
+
+    def test_transport_error_returns_none(self, client):
+        """Network failures degrade to None instead of propagating."""
+        client.jira._session.get.side_effect = RuntimeError("connection reset")
+        assert client.resolve_attachment_media_uuid("22501") is None

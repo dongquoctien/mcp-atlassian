@@ -7,9 +7,13 @@ Supports both ADF → plain text (for reading) and Markdown → ADF (for writing
 
 import copy
 import json
+import logging
 import re
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 _MEDIA_NODE_TYPES = frozenset({"media", "mediaSingle", "mediaGroup"})
 _JIRA_ISSUE_KEY_RE = re.compile(
@@ -17,6 +21,18 @@ _JIRA_ISSUE_KEY_RE = re.compile(
     r"([A-Z][A-Z0-9_]+-\d+(?:-\d+)*)"
     r"(?![A-Za-z0-9_/-])"
 )
+
+# Markdown image on its own line: ![alt](target "optional title")
+# ``target`` may be an attachment filename, a numeric attachment id, or a
+# Media Services UUID. Resolution happens via the ``media_resolver`` callback
+# passed into markdown_to_adf(); without one, images are left as plain text.
+_IMAGE_LINE_RE = re.compile(
+    r"^\s*!\[(?P<alt>[^\]]*)\]\("
+    r"(?P<target>[^\s)]+)"
+    r'(?:\s+"(?P<title>[^"]*)")?'
+    r"\)\s*$"
+)
+MEDIA_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$")
 
 
 def _append_text_nodes(
@@ -186,6 +202,54 @@ def _parse_inline_formatting(
     return nodes
 
 
+def make_media_single(
+    media_uuid: str,
+    alt: str = "",
+    width: int | None = None,
+    height: int | None = None,
+    layout: str = "align-start",
+) -> dict[str, Any]:
+    """Create an ADF ``mediaSingle`` node that Jira Cloud renders as an image.
+
+    The ``id`` must be a Media Services UUID, not the numeric Jira attachment
+    id -- posting a numeric id is rejected with ``ATTACHMENT_VALIDATION_ERROR``.
+    ``collection`` must be present (empty string) for issue attachments; this
+    mirrors exactly what the Jira editor itself stores.
+
+    Args:
+        media_uuid: Media Services UUID of the attachment.
+        alt: Alternative text (usually the filename).
+        width: Optional intrinsic width in pixels.
+        height: Optional intrinsic height in pixels.
+        layout: ADF layout, one of ``align-start``, ``center``, ``wide``, etc.
+
+    Returns:
+        ADF mediaSingle node dict.
+    """
+    media_attrs: dict[str, Any] = {
+        "type": "file",
+        "id": media_uuid,
+        "collection": "",
+    }
+    if alt:
+        media_attrs["alt"] = alt
+    if width:
+        media_attrs["width"] = width
+    if height:
+        media_attrs["height"] = height
+
+    attrs: dict[str, Any] = {"layout": layout}
+    if width:
+        attrs["width"] = width
+        attrs["widthType"] = "pixel"
+
+    return {
+        "type": "mediaSingle",
+        "attrs": attrs,
+        "content": [{"type": "media", "attrs": media_attrs}],
+    }
+
+
 def _make_paragraph(text: str, jira_base_url: str = "") -> dict[str, Any]:
     """Create an ADF paragraph node from text with inline formatting."""
     content = _parse_inline_formatting(text, jira_base_url)
@@ -214,16 +278,27 @@ def _make_task_item(
     }
 
 
-def markdown_to_adf(markdown_text: str, jira_base_url: str = "") -> dict[str, Any]:
+def markdown_to_adf(
+    markdown_text: str,
+    jira_base_url: str = "",
+    media_resolver: Callable[[str], str | None] | None = None,
+) -> dict[str, Any]:
     """Convert Markdown text to ADF (Atlassian Document Format) document.
 
     Implements a line-by-line parser that handles common Markdown constructs.
     Jira Cloud expand blocks can be written as
     ``{expand:Title}...{expand}``. No external dependencies required.
 
+    A standalone ``![alt](target)`` line becomes an ADF ``mediaSingle`` node
+    when ``media_resolver`` is supplied and resolves the target. Without a
+    resolver -- or when the target cannot be resolved -- the line is kept as
+    plain text so the reference is never silently dropped.
+
     Args:
         markdown_text: Markdown-formatted text to convert.
         jira_base_url: Jira base URL used to link bare issue keys.
+        media_resolver: Optional callable mapping an image target (filename,
+            numeric attachment id, or UUID) to a Media Services UUID.
 
     Returns:
         ADF document dict with version, type, and content keys.
@@ -438,6 +513,25 @@ def markdown_to_adf(markdown_text: str, jira_base_url: str = "") -> dict[str, An
                     }
                 )
             continue
+
+        # --- Image (standalone ![alt](target) line) ---
+        image_match = _IMAGE_LINE_RE.match(line)
+        if image_match and media_resolver is not None:
+            target = image_match.group("target")
+            media_uuid = None
+            try:
+                media_uuid = media_resolver(target)
+            except Exception:  # noqa: BLE001 - never fail a conversion on this
+                logger.warning(
+                    "Failed to resolve image target %r to a media UUID", target
+                )
+            if media_uuid:
+                doc["content"].append(
+                    make_media_single(media_uuid, alt=image_match.group("alt"))
+                )
+                i += 1
+                continue
+            # Unresolved: fall through so the original text is preserved.
 
         # --- Empty line (skip) ---
         if not stripped:

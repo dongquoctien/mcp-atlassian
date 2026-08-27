@@ -17,7 +17,9 @@ class TestIssuesMarkdownConversion:
         mixin = jira_fetcher
 
         # Mock the markdown conversion method
-        mixin._markdown_to_jira = Mock(side_effect=lambda x: f"[CONVERTED] {x}")
+        mixin._markdown_to_jira = Mock(
+            side_effect=lambda x, issue_key=None: f"[CONVERTED] {x}"
+        )
 
         # Add other mock methods
         mixin._get_account_id = MagicMock(return_value="test-account-id")
@@ -128,7 +130,9 @@ class TestIssuesMarkdownConversion:
         )
 
         # Verify markdown conversion was called
-        issues_mixin._markdown_to_jira.assert_called_once_with(markdown_description)
+        issues_mixin._markdown_to_jira.assert_called_once_with(
+            markdown_description, issue_key="TEST-123"
+        )
 
         # Verify the converted description was passed to API
         issues_mixin.jira.update_issue.assert_called_once_with(
@@ -168,7 +172,9 @@ class TestIssuesMarkdownConversion:
         )
 
         # Verify markdown conversion was called
-        issues_mixin._markdown_to_jira.assert_called_once_with(markdown_description)
+        issues_mixin._markdown_to_jira.assert_called_once_with(
+            markdown_description, issue_key="TEST-123"
+        )
 
         # Verify the converted description was passed to API
         issues_mixin.jira.update_issue.assert_called_once_with(
@@ -209,7 +215,9 @@ class TestIssuesMarkdownConversion:
         )
 
         # Verify markdown conversion was called
-        issues_mixin._markdown_to_jira.assert_called_once_with(markdown_description)
+        issues_mixin._markdown_to_jira.assert_called_once_with(
+            markdown_description, issue_key="TEST-123"
+        )
 
         # Verify all fields were updated correctly
         expected_fields = {
@@ -228,7 +236,7 @@ class TestIssuesMarkdownConversion:
         """Test that None descriptions are not converted."""
         # Reset the mock to check for actual None handling
         issues_mixin._markdown_to_jira = Mock(
-            side_effect=lambda x: f"[CONVERTED] {x}" if x else ""
+            side_effect=lambda x, issue_key=None: f"[CONVERTED] {x}" if x else ""
         )
 
         # Mock create response

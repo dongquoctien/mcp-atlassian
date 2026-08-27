@@ -1189,7 +1189,7 @@ class IssuesMixin(
             ):
                 preserve_description_media = bool(update_fields["description"].strip())
                 update_fields["description"] = self._markdown_to_jira(
-                    update_fields["description"]
+                    update_fields["description"], issue_key=issue_key
                 )
 
             # Resolve epic link aliases before processing kwargs
@@ -1251,7 +1251,9 @@ class IssuesMixin(
                     preserve_description_media = isinstance(value, str) and bool(
                         value.strip()
                     )
-                    update_fields["description"] = self._markdown_to_jira(value)
+                    update_fields["description"] = self._markdown_to_jira(
+                        value, issue_key=issue_key
+                    )
                 else:
                     # Process regular fields using _process_additional_fields
                     # Create a temporary dict with just this field

@@ -2,6 +2,8 @@
 
 import logging
 import os
+import re
+from collections.abc import Callable
 from typing import Any, Literal
 from urllib.parse import unquote
 
@@ -29,7 +31,7 @@ from mcp_atlassian.utils.ssrf_adapter import mount_ssrf_pinning
 from mcp_atlassian.utils.urls import make_ssrf_redirect_hook
 from mcp_atlassian.utils.user_agent import get_default_user_agent
 
-from ..models.jira.adf import markdown_to_adf
+from ..models.jira.adf import MEDIA_UUID_RE, markdown_to_adf
 from .config import JiraConfig, normalize_project_key
 
 # Configure logging
@@ -307,11 +309,96 @@ class JiraClient:
         _ = self.config.url if hasattr(self, "config") else ""
         return self.preprocessor.clean_jira_text(text)
 
-    def _markdown_to_jira(self, markdown_text: str) -> str | dict[str, Any]:
+    def resolve_attachment_media_uuid(self, attachment_id: str | int) -> str | None:
+        """Resolve a Jira attachment id to its Media Services UUID.
+
+        ADF media nodes reference attachments by a Media Services UUID, which no
+        public REST endpoint returns directly. Requesting the attachment content
+        WITHOUT following redirects yields a ``303`` whose ``Location`` header
+        points at ``api.media.atlassian.com/file/<UUID>/binary`` -- the UUID is
+        read back out of that URL.
+
+        Args:
+            attachment_id: Numeric Jira attachment id.
+
+        Returns:
+            The Media Services UUID, or None when it cannot be determined.
+        """
+        url = (
+            f"{self.config.url.rstrip('/')}"
+            f"/rest/api/3/attachment/content/{attachment_id}"
+        )
+        try:
+            response = self.jira._session.get(url, allow_redirects=False)
+        except Exception as exc:  # noqa: BLE001 - network/transport failures
+            logger.warning(
+                f"Failed to fetch attachment content for {attachment_id}: {exc}"
+            )
+            return None
+
+        location = response.headers.get("Location", "")
+        match = re.search(r"/file/([0-9a-fA-F-]{36})(?:/|$)", location)
+        if not match:
+            logger.warning(
+                f"No media UUID in redirect for attachment {attachment_id} "
+                f"(status {response.status_code})"
+            )
+            return None
+        return match.group(1)
+
+    def _build_media_resolver(
+        self, issue_key: str | None
+    ) -> Callable[[str], str | None] | None:
+        """Build the image-target resolver used during Markdown→ADF conversion.
+
+        Resolves, in order: a bare Media Services UUID (used as-is), a numeric
+        attachment id, or an attachment filename looked up on ``issue_key``.
+        Returns None when there is no issue context to resolve against.
+        """
+        if not issue_key or not self.config.is_cloud:
+            return None
+
+        filename_cache: dict[str, str] = {}
+
+        def resolve(target: str) -> str | None:
+            if MEDIA_UUID_RE.match(target):
+                return target
+            if target.isdigit():
+                return self.resolve_attachment_media_uuid(target)
+
+            if not filename_cache:
+                try:
+                    issue = self.jira.get_issue(issue_key, fields="attachment")
+                    attachments = (issue or {}).get("fields", {}).get(
+                        "attachment"
+                    ) or []
+                    for att in attachments:
+                        if att.get("filename") and att.get("id"):
+                            filename_cache[att["filename"]] = str(att["id"])
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"Failed to list attachments for {issue_key}: {exc}")
+                    return None
+
+            attachment_id = filename_cache.get(target)
+            if not attachment_id:
+                logger.warning(
+                    f"No attachment named {target!r} on {issue_key}; "
+                    "leaving the image reference as text"
+                )
+                return None
+            return self.resolve_attachment_media_uuid(attachment_id)
+
+        return resolve
+
+    def _markdown_to_jira(
+        self, markdown_text: str, issue_key: str | None = None
+    ) -> str | dict[str, Any]:
         """Convert Markdown to Jira format (ADF for Cloud, wiki markup for Server).
 
         Args:
             markdown_text: Text in Markdown format
+            issue_key: Optional issue key providing attachment context, so that
+                ``![alt](filename.png)`` can be embedded as a real image.
 
         Returns:
             ADF dict for Cloud, wiki markup string for Server/DC
@@ -321,7 +408,11 @@ class JiraClient:
 
         if self.config.is_cloud:
             try:
-                return markdown_to_adf(markdown_text, jira_base_url=self.config.url)
+                return markdown_to_adf(
+                    markdown_text,
+                    jira_base_url=self.config.url,
+                    media_resolver=self._build_media_resolver(issue_key),
+                )
             except Exception as e:
                 logger.warning(f"Error converting markdown to ADF: {e}")
                 return {
