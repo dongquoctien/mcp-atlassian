@@ -28,6 +28,22 @@ class AttachmentsOperationsProto(Protocol):
             A dictionary with upload results
         """
 
+    @abstractmethod
+    def upload_attachment_data(
+        self, issue_key: str, filename: str, data: bytes
+    ) -> dict[str, Any]:
+        """
+        Upload a single attachment to a Jira issue from in-memory bytes.
+
+        Args:
+            issue_key: The Jira issue key (e.g., 'PROJ-123')
+            filename: The filename to store the attachment under
+            data: The raw file bytes
+
+        Returns:
+            A dictionary with upload result information
+        """
+
 
 class FormsOperationsProto(Protocol):
     """Protocol defining ProForma forms operations interface."""

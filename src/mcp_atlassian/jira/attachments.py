@@ -1,5 +1,6 @@
 """Attachment operations for Jira API."""
 
+import io
 import logging
 import mimetypes
 import os
@@ -424,6 +425,97 @@ class AttachmentsMixin(JiraClient, AttachmentsOperationsProto):
         except Exception as e:
             error_msg = str(e)
             logger.error(f"Error uploading attachment: {error_msg}")
+            return {"success": False, "error": error_msg}
+
+    def upload_attachment_data(
+        self, issue_key: str, filename: str, data: bytes
+    ) -> dict[str, Any]:
+        """
+        Upload a single attachment to a Jira issue from in-memory bytes.
+
+        Unlike ``upload_attachment``, this does NOT read from the filesystem,
+        so it is not confined to the workspace directory. The caller supplies
+        the raw bytes (e.g. decoded from a base64 payload received over MCP),
+        which is the safe path for content that lives outside the server CWD.
+
+        Args:
+            issue_key: The Jira issue key (e.g., 'PROJ-123')
+            filename: The filename to store the attachment under in Jira
+            data: The raw file bytes
+
+        Returns:
+            A dictionary with upload result information
+        """
+        if not issue_key:
+            logger.error("No issue key provided for attachment upload")
+            return {"success": False, "error": "No issue key provided"}
+
+        if not filename:
+            logger.error("No filename provided for attachment upload")
+            return {"success": False, "error": "No filename provided"}
+
+        if not data:
+            logger.error("No data provided for attachment upload")
+            return {"success": False, "error": "No data provided"}
+
+        if len(data) > ATTACHMENT_MAX_BYTES:
+            msg = (
+                f"Attachment '{filename}' is {len(data)} bytes which exceeds "
+                "the 50 MB inline limit."
+            )
+            logger.error(msg)
+            return {"success": False, "error": msg}
+
+        try:
+            # Keep only the basename so a caller-supplied filename cannot embed
+            # a path; the bytes are already in memory, nothing is read from disk.
+            safe_filename = os.path.basename(filename)
+            logger.info(
+                f"Uploading in-memory attachment {safe_filename} "
+                f"({len(data)} bytes) to issue {issue_key}"
+            )
+
+            buffer = io.BytesIO(data)
+            # add_attachment_object() derives the stored filename from the
+            # file-like object's .name attribute.
+            buffer.name = safe_filename
+
+            attachment = self.jira.add_attachment_object(
+                issue_key=issue_key, attachment=buffer
+            )
+
+            # The REST API returns a list with one attachment object on success.
+            att_id = None
+            if isinstance(attachment, list) and attachment:
+                first = attachment[0]
+                if isinstance(first, dict):
+                    att_id = first.get("id")
+            elif isinstance(attachment, dict):
+                att_id = attachment.get("id")
+
+            if attachment:
+                logger.info(
+                    f"Successfully uploaded attachment {safe_filename} to {issue_key}"
+                )
+                return {
+                    "success": True,
+                    "issue_key": issue_key,
+                    "filename": safe_filename,
+                    "size": len(data),
+                    "id": att_id,
+                }
+
+            logger.error(
+                f"Failed to upload attachment {safe_filename} to {issue_key}"
+            )
+            return {
+                "success": False,
+                "error": f"Failed to upload attachment {safe_filename} to {issue_key}",
+            }
+
+        except Exception as e:
+            error_msg = str(e)
+            logger.error(f"Error uploading in-memory attachment: {error_msg}")
             return {"success": False, "error": error_msg}
 
     def upload_attachments(

@@ -22,6 +22,7 @@ from mcp_atlassian.servers.error_handling import ErrorPreservingFastMCP
 from mcp_atlassian.servers.helpers import resolve_transition
 from mcp_atlassian.utils.decorators import check_write_access
 from mcp_atlassian.utils.env import get_regex_env
+from mcp_atlassian.utils.io import validate_safe_path
 from mcp_atlassian.utils.media import (
     ATTACHMENT_MAX_BYTES,
     fetch_and_encode_attachment,
@@ -1321,6 +1322,121 @@ async def download_attachments(
     )
 
     return contents
+
+
+@jira_mcp.tool(
+    tags={"jira", "write", "toolset:jira_attachments"},
+    annotations={"title": "Upload Attachment", "destructiveHint": False},
+)
+@check_write_access
+async def upload_attachment(
+    ctx: Context,
+    issue_key: Annotated[
+        str,
+        Field(
+            description="Jira issue key to attach the file to (e.g., 'PROJ-123').",
+            pattern=ISSUE_KEY_PATTERN,
+        ),
+    ],
+    filename: Annotated[
+        str,
+        Field(
+            description=(
+                "Filename to store the attachment under in Jira "
+                "(e.g., 'pos-error.png'). Reference it from a comment or "
+                "description afterwards with ![alt](filename)."
+            )
+        ),
+    ],
+    file_path: Annotated[
+        str | None,
+        Field(
+            description=(
+                "(Optional) Local path to the file to upload. Must resolve "
+                "inside the server working directory. Use base64_content "
+                "instead for files outside the workspace (e.g. a temp/"
+                "scratchpad folder). Provide exactly one of file_path or "
+                "base64_content."
+            )
+        ),
+    ] = None,
+    base64_content: Annotated[
+        str | None,
+        Field(
+            description=(
+                "(Optional) Base64-encoded file bytes. Use this when the file "
+                "lives outside the server working directory. Provide exactly "
+                "one of file_path or base64_content."
+            )
+        ),
+    ] = None,
+) -> str:
+    """Upload a file as an attachment to an existing Jira issue.
+
+    Attaches the file to the issue so it can then be embedded in a comment or
+    the description by referencing its filename, e.g. ``![alt](filename.png)``.
+
+    Provide the file EITHER as ``file_path`` (a path inside the server working
+    directory) OR as ``base64_content`` together with ``filename``. base64 is
+    the right choice for files that live outside the workspace (temp folders,
+    generated screenshots), which a raw path cannot reach for safety reasons.
+
+    Args:
+        ctx: The FastMCP context.
+        issue_key: The Jira issue key.
+        filename: Filename to store the attachment under.
+        file_path: Local path inside the workspace (mutually exclusive with
+            base64_content).
+        base64_content: Base64-encoded file bytes (mutually exclusive with
+            file_path).
+
+    Returns:
+        JSON string with the upload result (success, filename, size, id).
+    """
+    if bool(file_path) == bool(base64_content):
+        return json.dumps(
+            {
+                "success": False,
+                "error": (
+                    "Provide exactly one of file_path or base64_content."
+                ),
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+
+    if base64_content is not None:
+        try:
+            data = base64.b64decode(base64_content, validate=True)
+        except Exception as exc:  # noqa: BLE001 - report decode error to caller
+            return json.dumps(
+                {"success": False, "error": f"Invalid base64_content: {exc}"},
+                indent=2,
+                ensure_ascii=False,
+            )
+    else:
+        # file_path branch: confine to the workspace, then read into memory.
+        try:
+            safe_path = validate_safe_path(file_path)
+        except ValueError as exc:
+            return json.dumps(
+                {"success": False, "error": str(exc)},
+                indent=2,
+                ensure_ascii=False,
+            )
+        if not safe_path.is_file():
+            return json.dumps(
+                {"success": False, "error": f"File not found: {file_path}"},
+                indent=2,
+                ensure_ascii=False,
+            )
+        data = safe_path.read_bytes()
+
+    jira = await get_jira_fetcher(ctx)
+    result = jira.upload_attachment_data(
+        issue_key=issue_key, filename=filename, data=data
+    )
+    return json.dumps(result, indent=2, ensure_ascii=False)
 
 
 @jira_mcp.tool(
